@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "loadpulse-data"
-version = "2.0.0"
-description = "AEMO NEM 五大調度區逐小時負載資料集（1998–2026）封裝套件"
+version = "2.1.0"
+description = "AEMO NEM 五大調度區逐小時負載資料集（1999–2026）封裝套件"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [

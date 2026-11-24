@@ -2,22 +2,27 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.metadata
 import importlib.resources
+import numbers
 import re
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 import pandas as pd
 import pyarrow.parquet as pq
 
-_PACKAGE_VERSION_FALLBACK = "2.0.0"
+_PACKAGE_VERSION_FALLBACK = "2.1.0"
 
-DATA_FILENAME = "AU_AEMO_NEM_hourly_1998_2026_full_qc.parquet"
+DATA_FILENAME = "AU_AEMO_NEM_hourly_1999_2026_full_qc.parquet"
 
 VALID_REGIONS: tuple[str, ...] = ("NSW1", "QLD1", "SA1", "TAS1", "VIC1")
+
+VALID_DAY_TYPES: tuple[str, ...] = ("WEEKDAY", "WEEKEND", "PUBLIC_HOLIDAY")
 
 TRAIN_COLUMNS: list[str] = [
     "region_id",
@@ -30,7 +35,6 @@ TRAIN_COLUMNS: list[str] = [
     "load_mw",
     "day_type",
     "is_public_holiday",
-    "is_emergency_closure",
     "is_covid_period",
     "is_missing",
     "quality_flag",
@@ -47,8 +51,6 @@ ALL_COLUMNS: list[str] = [
     "is_duplicate",
     "is_dst_transition",
     "holiday_name",
-    "emergency_event_category",
-    "emergency_scope",
     "source_file",
     "source_file_sha256",
     "version",
@@ -68,7 +70,6 @@ _META_KEYS: tuple[str, ...] = (
     "master_sources_sha256",
     "input_raw_parquet_sha256",
     "external_holidays_sha256",
-    "external_emergency_sha256",
     "generated_at_utc",
 )
 
@@ -85,6 +86,15 @@ def _data_path() -> Iterator[Path]:
                 f"找不到內嵌資料檔 {DATA_FILENAME}（解析路徑：{path}）。"
             )
         yield path
+
+
+def _sha256_file(path: Path, chunk_size: int = 8 * 1024 * 1024) -> str:
+    """分塊計算檔案 SHA-256 十六進位雜湊值。"""
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(chunk_size):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _validate_region(region: Any) -> str:
@@ -134,13 +144,44 @@ def _to_utc(value: str | pd.Timestamp | datetime | None, *, is_end: bool) -> pd.
     return ts.tz_convert("UTC")
 
 
+def _normalize_years(year: int | Sequence[int] | None) -> list[int] | None:
+    """驗證並正規化年份參數為不重複的整數清單。"""
+    if year is None:
+        return None
+    if isinstance(year, (bool, str, bytes)):
+        raise ValueError(f"year 必須為整數或整數序列，收到 {type(year).__name__}: {year!r}。")
+    if isinstance(year, numbers.Integral):
+        y = int(year)
+        if y < 1:
+            raise ValueError(f"year 必須為正整數，收到 {year!r}。")
+        return [y]
+    if isinstance(year, Iterable):
+        years: list[int] = []
+        seen: set[int] = set()
+        for item in year:
+            if isinstance(item, bool) or not isinstance(item, numbers.Integral):
+                raise ValueError(
+                    f"year 序列內所有元素皆須為整數，收到 {type(item).__name__}: {item!r}。"
+                )
+            y = int(item)
+            if y < 1:
+                raise ValueError(f"year 序列內所有年份皆須為正整數，收到 {item!r}。")
+            if y not in seen:
+                seen.add(y)
+                years.append(y)
+        if not years:
+            raise ValueError("year 序列不可為空。")
+        return years
+    raise ValueError(f"year 必須為整數、整數序列或 None，收到 {type(year).__name__}: {year!r}。")
+
+
 def load_aemo_data(
     region: str,
     start: str | pd.Timestamp | None = None,
     end: str | pd.Timestamp | None = None,
+    year: int | Sequence[int] | None = None,
     full_qc: bool = False,
     exclude_covid: bool = False,
-    exclude_emergency: bool = False,
     drop_missing: bool = False,
     zero_indexed_dow: bool = False,
     include_wp1_aliases: bool = False,
@@ -151,9 +192,9 @@ def load_aemo_data(
         region: 調度區代碼，不分大小寫，必須為 NSW1、QLD1、SA1、TAS1、VIC1 之一。
         start: 起始 UTC 時間（含），支援 ISO 字串或 pd.Timestamp；無時區字串視為 UTC。
         end: 結束 UTC 時間（含）；若為純日期字串如 "2025-12-31"，自動延伸至 23:59:59+00:00。
-        full_qc: 若為 True 輸出全部 28 個稽核欄位；預設 False 僅輸出 14 個主訓練欄位。
+        year: 指定篩選的單一 UTC 年份（例如 2024）或年份序列（例如 [2023, 2024]）。
+        full_qc: 若為 True 輸出全部 25 個稽核欄位；預設 False 僅輸出 13 個主訓練欄位。
         exclude_covid: 若為 True，排除 is_covid_period == 1 之列。
-        exclude_emergency: 若為 True，排除 is_emergency_closure == 1 之列。
         drop_missing: 若為 True，移除 is_missing == 1 之缺失列；預設 False 忠實保留 NaN。
         zero_indexed_dow: 若為 True，將 day_of_week 由 ISO 1–7 轉為 0=Mon..6=Sun（int8）。
         include_wp1_aliases: 若為 True，額外附加下游診斷介面相容之別名欄位。
@@ -164,6 +205,7 @@ def load_aemo_data(
     region_norm = _validate_region(region)
     start_ts = _to_utc(start, is_end=False)
     end_ts = _to_utc(end, is_end=True)
+    years = _normalize_years(year)
 
     if start_ts is not None and end_ts is not None and start_ts > end_ts:
         raise ValueError(
@@ -181,10 +223,10 @@ def load_aemo_data(
         mask &= df["timestamp_utc"] >= start_ts
     if end_ts is not None:
         mask &= df["timestamp_utc"] <= end_ts
+    if years is not None:
+        mask &= df["timestamp_utc"].dt.year.isin(years)
     if exclude_covid:
         mask &= df["is_covid_period"] == 0
-    if exclude_emergency:
-        mask &= df["is_emergency_closure"] == 0
     if drop_missing:
         mask &= df["is_missing"] == 0
 
@@ -211,7 +253,6 @@ def load_aemo_data(
 def get_contiguous_segments(
     region: str,
     exclude_covid: bool = False,
-    exclude_emergency: bool = False,
     min_hours: int = 24,
 ) -> pd.DataFrame:
     """查詢指定調度區內所有嚴格連續 1 小時步長且無缺值的時間區段。
@@ -219,7 +260,6 @@ def get_contiguous_segments(
     Args:
         region: 調度區代碼（NSW1、QLD1、SA1、TAS1、VIC1）。
         exclude_covid: 若為 True，排除 COVID-19 期間並重新切分連續區段。
-        exclude_emergency: 若為 True，排除緊急停班事件期間並重新切分連續區段。
         min_hours: 最短連續小時數門檻（預設 24）。
 
     Returns:
@@ -233,7 +273,6 @@ def get_contiguous_segments(
     df = load_aemo_data(
         region_norm,
         exclude_covid=exclude_covid,
-        exclude_emergency=exclude_emergency,
         drop_missing=True,
     )
     df = df.loc[df["is_missing"] == 0].reset_index(drop=True)
@@ -272,13 +311,14 @@ def get_contiguous_segments(
 
 
 def get_dataset_info() -> dict[str, Any]:
-    """讀取內嵌 Parquet 元數據與各調度區覆蓋範圍統計。"""
+    """讀取內嵌 Parquet 元數據、檔案 SHA-256 與各調度區覆蓋範圍統計。"""
     try:
         package_version = importlib.metadata.version("loadpulse-data")
     except importlib.metadata.PackageNotFoundError:
         package_version = _PACKAGE_VERSION_FALLBACK
 
     with _data_path() as parquet_path:
+        parquet_sha256 = _sha256_file(parquet_path)
         schema = pq.read_schema(parquet_path)
         raw_meta = schema.metadata or {}
         meta = {
@@ -320,10 +360,10 @@ def get_dataset_info() -> dict[str, Any]:
         "package_version": package_version,
         "dataset_version": dataset_version,
         "pipeline_version": meta["pipeline_version"],
+        "parquet_sha256": parquet_sha256,
         "master_sources_sha256": meta["master_sources_sha256"],
         "input_raw_parquet_sha256": meta["input_raw_parquet_sha256"],
         "external_holidays_sha256": meta["external_holidays_sha256"],
-        "external_emergency_sha256": meta["external_emergency_sha256"],
         "generated_at_utc": meta["generated_at_utc"],
         "total_rows": int(len(df)),
         "n_columns": int(len(schema.names)),

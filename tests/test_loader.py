@@ -1,8 +1,9 @@
-"""Unit tests for the loadpulse_data package."""
+"""Unit tests for the loadpulse_data v2.1.0 package."""
 
 from __future__ import annotations
 
 import importlib.resources
+import inspect
 import re
 import sys
 import traceback
@@ -16,6 +17,7 @@ from loadpulse_data import (
     ALL_COLUMNS,
     DATA_FILENAME,
     TRAIN_COLUMNS,
+    VALID_DAY_TYPES,
     VALID_REGIONS,
     get_contiguous_segments,
     get_dataset_info,
@@ -23,11 +25,11 @@ from loadpulse_data import (
 )
 
 EXPECTED_COUNTS = {
-    "NSW1": 244_991,
-    "QLD1": 244_991,
-    "SA1": 244_991,
-    "TAS1": 188_531,
-    "VIC1": 244_991,
+    "NSW1": 244_382,
+    "QLD1": 244_382,
+    "SA1": 244_382,
+    "TAS1": 183_014,
+    "VIC1": 244_382,
 }
 EXPECTED_MISSING = {
     "NSW1": 4,
@@ -36,8 +38,9 @@ EXPECTED_MISSING = {
     "TAS1": 0,
     "VIC1": 4,
 }
-EXPECTED_TOTAL_ROWS = 1_168_495
-EXPECTED_DATASET_VERSION = "v2.0.0+src.937f330e39c2+raw.ba37ed923620"
+EXPECTED_TOTAL_ROWS = 1_160_542
+EXPECTED_DATASET_VERSION = "v2.1.0+src.937f330e39c2+raw.ba37ed923620"
+EXPECTED_PARQUET_SHA256 = "37c9e185b74ce871750857355eef774c77c6262f8841538f5ff4e154d958bd91"
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -47,10 +50,10 @@ def test_get_dataset_info() -> None:
         "package_version",
         "dataset_version",
         "pipeline_version",
+        "parquet_sha256",
         "master_sources_sha256",
         "input_raw_parquet_sha256",
         "external_holidays_sha256",
-        "external_emergency_sha256",
         "generated_at_utc",
         "total_rows",
         "n_columns",
@@ -58,25 +61,32 @@ def test_get_dataset_info() -> None:
         "regions",
     }
     assert required_keys.issubset(info.keys()), f"Missing keys: {required_keys - info.keys()}"
-    assert info["package_version"] == "2.0.0"
-    assert info["pipeline_version"] == "2.0.0"
+    assert "external_emergency_sha256" not in info
+    assert info["package_version"] == "2.1.0"
+    assert loadpulse_data.__version__ == "2.1.0"
+    assert info["pipeline_version"] == "2.1.0"
     assert info["dataset_version"] == EXPECTED_DATASET_VERSION
     assert info["total_rows"] == EXPECTED_TOTAL_ROWS
-    assert info["n_columns"] == 28
+    assert info["n_columns"] == 25
     assert info["data_file"] == DATA_FILENAME
+    assert DATA_FILENAME == "AU_AEMO_NEM_hourly_1999_2026_full_qc.parquet"
+    assert info["parquet_sha256"] == EXPECTED_PARQUET_SHA256
 
     for sha_key in (
+        "parquet_sha256",
         "master_sources_sha256",
         "input_raw_parquet_sha256",
         "external_holidays_sha256",
-        "external_emergency_sha256",
     ):
         assert isinstance(info[sha_key], str)
         assert SHA256_RE.match(info[sha_key]), f"Invalid SHA-256 for {sha_key}: {info[sha_key]!r}"
 
     assert isinstance(info["generated_at_utc"], str) and len(info["generated_at_utc"]) > 0
     assert tuple(info["regions"].keys()) == VALID_REGIONS
-    assert info["regions"]["TAS1"]["start_utc"].startswith("2005-05-16")
+    for region in ("NSW1", "QLD1", "SA1", "VIC1"):
+        assert info["regions"][region]["start_utc"] == "1999-01-01T00:00:00+00:00"
+    assert info["regions"]["TAS1"]["start_utc"] == "2006-01-01T00:00:00+00:00"
+
     for region in VALID_REGIONS:
         reg_info = info["regions"][region]
         assert reg_info["rows"] == EXPECTED_COUNTS[region]
@@ -116,19 +126,69 @@ def test_missing_values_preserved_and_droppable() -> None:
     assert int((nsw_clean["is_missing"] == 1).sum()) == 0
 
 
-def test_column_views_train_vs_full_qc() -> None:
+def test_column_views_and_emergency_removal() -> None:
+    assert "exclude_emergency" not in inspect.signature(load_aemo_data).parameters
+    assert "exclude_emergency" not in inspect.signature(get_contiguous_segments).parameters
+
+    removed_cols = {"is_emergency_closure", "emergency_event_category", "emergency_scope"}
+    assert removed_cols.isdisjoint(TRAIN_COLUMNS)
+    assert removed_cols.isdisjoint(ALL_COLUMNS)
+
     df_train = load_aemo_data("NSW1", start="2025-01-01", end="2025-01-02")
-    assert len(TRAIN_COLUMNS) == 14
+    assert len(TRAIN_COLUMNS) == 13
     assert list(df_train.columns) == TRAIN_COLUMNS
 
     df_full = load_aemo_data("NSW1", start="2025-01-01", end="2025-01-02", full_qc=True)
-    assert len(ALL_COLUMNS) == 28
+    assert len(ALL_COLUMNS) == 25
     assert list(df_full.columns) == ALL_COLUMNS
 
     ref = importlib.resources.files("loadpulse_data").joinpath("data", DATA_FILENAME)
     with importlib.resources.as_file(ref) as parquet_path:
         schema = pq.read_schema(parquet_path)
     assert list(df_full.columns) == list(schema.names)
+
+
+def test_day_type_pure_three_classes_and_priority() -> None:
+    expected_classes = set(VALID_DAY_TYPES)
+    assert expected_classes == {"WEEKDAY", "WEEKEND", "PUBLIC_HOLIDAY"}
+
+    for region in VALID_REGIONS:
+        df = load_aemo_data(region)
+        observed_classes = set(df["day_type"].astype(str).unique())
+        assert observed_classes == expected_classes
+
+        hol = df["is_public_holiday"] == 1
+        wknd = df["is_weekend"] == 1
+        assert (df.loc[hol, "day_type"].astype(str) == "PUBLIC_HOLIDAY").all()
+        assert (df.loc[(~hol) & wknd, "day_type"].astype(str) == "WEEKEND").all()
+        assert (df.loc[(~hol) & (~wknd), "day_type"].astype(str) == "WEEKDAY").all()
+
+
+def test_year_filtering_single_multi_and_validation() -> None:
+    df_2024 = load_aemo_data("NSW1", year=2024)
+    assert len(df_2024) == 8784
+    assert set(df_2024["timestamp_utc"].dt.year.unique()) == {2024}
+
+    df_2324 = load_aemo_data("NSW1", year=[2023, 2024])
+    assert len(df_2324) == 8760 + 8784
+    assert set(df_2324["timestamp_utc"].dt.year.unique()) == {2023, 2024}
+
+    df_range = load_aemo_data("NSW1", year=range(2023, 2025))
+    assert len(df_range) == len(df_2324)
+
+    df_dedup = load_aemo_data("NSW1", year=[2024, 2024])
+    assert len(df_dedup) == 8784
+
+    df_combo = load_aemo_data("NSW1", start="2024-06-01", end="2024-06-30", year=2024)
+    assert len(df_combo) == 30 * 24
+
+    for bad_year in ("2024", True, False, [], 0, -2024, [2024, "2023"], [2024, True]):
+        raised = False
+        try:
+            load_aemo_data("NSW1", year=bad_year)  # type: ignore[arg-type]
+        except ValueError:
+            raised = True
+        assert raised, f"Expected ValueError for year={bad_year!r}"
 
 
 def test_date_slicing_and_timestamp_inputs() -> None:
@@ -159,14 +219,10 @@ def test_date_slicing_and_timestamp_inputs() -> None:
         assert raised, f"Expected ValueError for {bad_kwargs!r}"
 
 
-def test_exclude_covid_and_emergency() -> None:
+def test_exclude_covid() -> None:
     df_no_covid = load_aemo_data("NSW1", exclude_covid=True)
     assert int((df_no_covid["is_covid_period"] == 1).sum()) == 0
     assert len(df_no_covid) == EXPECTED_COUNTS["NSW1"] - 28_609
-
-    df_no_em = load_aemo_data("NSW1", exclude_emergency=True)
-    assert int((df_no_em["is_emergency_closure"] == 1).sum()) == 0
-    assert len(df_no_em) == EXPECTED_COUNTS["NSW1"] - 840
 
 
 def test_zero_indexed_dow() -> None:
@@ -182,7 +238,7 @@ def test_zero_indexed_dow() -> None:
 def test_wp1_aliases() -> None:
     df_train_alias = load_aemo_data("NSW1", include_wp1_aliases=True)
     expected_tail = ["load_value", "date", "hour", "timezone", "is_dst_transition", "unit"]
-    assert len(df_train_alias.columns) == 20
+    assert len(df_train_alias.columns) == 19
     assert list(df_train_alias.columns) == TRAIN_COLUMNS + expected_tail
     assert df_train_alias["load_value"].rename(None).equals(df_train_alias["load_mw"].rename(None))
     assert df_train_alias["date"].rename(None).equals(df_train_alias["local_date"].rename(None))
@@ -193,8 +249,8 @@ def test_wp1_aliases() -> None:
     df_full_alias = load_aemo_data(
         "NSW1", start="2025-01-01", end="2025-01-02", full_qc=True, include_wp1_aliases=True
     )
-    assert len(df_full_alias.columns) == 33
-    assert len(set(df_full_alias.columns)) == 33
+    assert len(df_full_alias.columns) == 30
+    assert len(set(df_full_alias.columns)) == 30
 
 
 def test_contiguous_segments_strict_hourly() -> None:
@@ -236,14 +292,6 @@ def test_contiguous_segments_min_hours_and_exclusions() -> None:
         assert int((sub["is_covid_period"] == 1).sum()) == 0
         assert int((sub["is_missing"] == 1).sum()) == 0
 
-    segs_no_em = get_contiguous_segments("NSW1", exclude_emergency=True, min_hours=24)
-    for row in segs_no_em.itertuples(index=False):
-        sub = full_df.loc[
-            (full_df["timestamp_utc"] >= row.start_utc)
-            & (full_df["timestamp_utc"] <= row.end_utc)
-        ]
-        assert int((sub["is_emergency_closure"] == 1).sum()) == 0
-
     for bad_min in (0, -1, True):
         raised = False
         try:
@@ -254,7 +302,7 @@ def test_contiguous_segments_min_hours_and_exclusions() -> None:
 
 
 def test_invalid_region_and_case_normalization() -> None:
-    for bad_region in ("XYZ", "NSW1,VIC1", "", "   ", None, ["NSW1"], 123):
+    for bad_region in ("WA1", "XYZ", "NSW1,VIC1", "", "   ", None, ["NSW1"], 123):
         for fn in (load_aemo_data, get_contiguous_segments):
             raised = False
             try:
@@ -280,7 +328,7 @@ def test_empty_slice_returns_expected_schema() -> None:
         "NSW1", start="2099-01-01", end="2099-01-02", full_qc=True, include_wp1_aliases=True
     )
     assert df_empty_full.empty
-    assert len(df_empty_full.columns) == 33
+    assert len(df_empty_full.columns) == 30
 
 
 def main() -> int:
