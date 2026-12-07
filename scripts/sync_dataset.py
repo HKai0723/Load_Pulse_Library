@@ -13,14 +13,14 @@ from pathlib import Path
 import pyarrow.parquet as pq
 
 DEFAULT_SOURCE = Path(
-    r"C:\school\Load_Pulse\data\processed\AU_AEMO_NEM_hourly_1999_2026_full_qc.parquet"
+    r"C:\school\Load_Pulse\data\processed\AU_AEMO_NEM_hourly_1999_2026_with_pv.parquet"
 )
 DEFAULT_DEST = (
     Path(__file__).resolve().parents[1]
     / "src"
     / "loadpulse_data"
     / "data"
-    / "AU_AEMO_NEM_hourly_1999_2026_full_qc.parquet"
+    / "AU_AEMO_NEM_hourly_1999_2026_with_pv.parquet"
 )
 
 EXPECTED_COLUMNS: list[str] = [
@@ -32,6 +32,8 @@ EXPECTED_COLUMNS: list[str] = [
     "is_weekend",
     "is_dst",
     "load_mw",
+    "rooftop_pv_mw",
+    "gross_load_mw",
     "day_type",
     "is_public_holiday",
     "is_covid_period",
@@ -49,13 +51,17 @@ EXPECTED_COLUMNS: list[str] = [
     "source_file",
     "source_file_sha256",
     "version",
+    "pv_quality_flag",
+    "pv_mean_qi",
+    "pv_interval_count",
 ]
 
 REQUIRED_META_KEYS: tuple[str, ...] = (
     "pipeline_version",
-    "master_sources_sha256",
-    "input_raw_parquet_sha256",
-    "external_holidays_sha256",
+    "cleaning_policy",
+    "base_full_qc_sha256",
+    "rooftop_pv_bundle_sha256",
+    "rooftop_pv_hourly_sha256",
     "generated_at_utc",
 )
 
@@ -98,7 +104,7 @@ def _format_mb(size_bytes: int) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Sync AU_AEMO_NEM_hourly_1999_2026_full_qc.parquet into loadpulse_data."
+        description="Sync AU_AEMO_NEM_hourly_1999_2026_with_pv.parquet into loadpulse_data."
     )
     parser.add_argument(
         "--source",
@@ -129,7 +135,7 @@ def main(argv: list[str] | None = None) -> int:
     src_info = _inspect_parquet(source)
     if src_info["columns"] != EXPECTED_COLUMNS:
         print(
-            "ERROR: Source schema columns do not match expected 25 columns.\n"
+            "ERROR: Source schema columns do not match expected 30 columns.\n"
             f"  Expected: {EXPECTED_COLUMNS}\n"
             f"  Actual:   {src_info['columns']}",
             file=sys.stderr,
